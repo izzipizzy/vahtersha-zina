@@ -5,7 +5,7 @@ import html
 import secrets
 import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType
@@ -15,7 +15,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from . import poster
+from . import link_preview, poster
 
 router = Router(name='approval')
 PRIVATE = F.chat.type == ChatType.PRIVATE
@@ -35,6 +35,7 @@ class Review:
     name: str
     expires: float
     owner: int
+    choice: link_preview.Choice = link_preview.Choice()
 
 
 class Approvals:
@@ -123,19 +124,35 @@ async def settings(message: Message, bot: Bot, group_id: int, approvals: Approva
     await menu(message, approvals, scope)
 
 
-async def preview(bot, approvals, owner, item):
+def review_content(item, token):
     post = item.post
-    token = secrets.token_hex(10)
     body = post.text or post.caption or 'Медиа без подписи'
     excerpt = html.escape(body[:300] + ('…' if len(body) > 300 else ''))
     title = html.escape(post.chat.title or 'Канал')
     url = poster.post_link(post.chat, post.message_id)
     text = (f'<a href="{url}">{title} · Пост №{post.message_id}</a>\n\n{excerpt}\n\n'
             f'<b>Подпись · {html.escape(item.name)}</b>\n{item.signature}')
-    keys = keyboard([[button('✅ Добавить подпись', f'apply:{token}')],
-                     [button('Другой шаблон', f'pick:{token}'), button('Изменить разово', f'once:{token}')],
-                     [button('Пропустить', f'skip:{token}')]])
-    await bot.send_message(owner, text, reply_markup=keys)
+    urls = link_preview.links(post)
+    opts = item.choice.options(post, urls)
+    rows = []
+    if urls:
+        status = 'Без превью'
+        if opts.url:
+            label = html.escape(opts.url[:150] + ('…' if len(opts.url) > 150 else ''))
+            status = f'<a href="{html.escape(opts.url)}">{label}</a>'
+        text += f'\n\nПревью: {status}'
+        rows = item.choice.rows(urls, lambda label, code: button(label, f'link:{token}:{code}'))
+    confirm = '✅ Применить подпись и превью' if urls else '✅ Добавить подпись'
+    rows.extend([[button(confirm, f'apply:{token}')],
+                 [button('Другой шаблон', f'pick:{token}'), button('Изменить разово', f'once:{token}')],
+                 [button('Пропустить', f'skip:{token}')]])
+    return dict(text=text, reply_markup=keyboard(rows), link_preview_options=opts, disable_web_page_preview=None)
+
+
+async def preview(bot, approvals, owner, item):
+    post = item.post
+    token = secrets.token_hex(10)
+    await bot.send_message(owner, **review_content(item, token))
     approvals.expire(post)
     if len(approvals.pending) >= 100:
         approvals.pending.pop(next(iter(approvals.pending)))
@@ -154,7 +171,8 @@ async def offer(bot, group_id, approvals, post):
         if (post.text or post.caption or '').rstrip().endswith(poster.plain(body).strip()):
             return
         try:
-            await preview(bot, approvals, scope[1], Review(post, body, name, time.monotonic() + 86400, scope[1]))
+            choice = link_preview.Choice.original(post, link_preview.links(post))
+            await preview(bot, approvals, scope[1], Review(post, body, name, time.monotonic() + 86400, scope[1], choice))
         except TelegramAPIError:
             return  # the owner may have blocked the bot
 
@@ -197,7 +215,8 @@ async def apply(bot, item):
         return 'Такая подпись уже есть в посте.'
     options = dict(chat_id=post.chat.id, message_id=post.message_id, reply_markup=post.reply_markup)
     if post.text:
-        await bot.edit_message_text(text=body, link_preview_options=poster.preview_options(post), **options)
+        opts = item.choice.options(post, link_preview.links(post))
+        await bot.edit_message_text(text=body, link_preview_options=opts, disable_web_page_preview=None, **options)
     else:
         await bot.edit_message_caption(caption=body, show_caption_above_media=post.show_caption_above_media, **options)
     return None
@@ -218,9 +237,26 @@ async def action(cb: CallbackQuery, bot: Bot, group_id: int, approvals: Approval
         selected = next((t for t in templates if str(t[0]) == args[-1]), None) if args else None
         approvals.expire()
         item = approvals.pending.get(arg)
-        if op in ('apply', 'skip', 'pick', 'choose', 'once'):
+        if op in ('apply', 'skip', 'pick', 'choose', 'once', 'link'):
             if not item or (item.post.chat.id, item.owner) != scope:
                 return await cb.answer(EXPIRED, show_alert=True)
+        if op == 'link':
+            urls = link_preview.links(item.post)
+            if not urls or len(args) != 2:
+                return await cb.answer(EXPIRED, show_alert=True)
+            try:
+                choice = item.choice.change(args[1], item.post, urls)
+            except ValueError:
+                return await cb.answer(EXPIRED, show_alert=True)
+            if choice == item.choice:
+                return await cb.answer()
+            updated = replace(item, choice=choice)
+            try:
+                await msg.edit_text(**review_content(updated, arg))
+            except TelegramAPIError:
+                return await cb.answer('Не удалось обновить превью. Выберите другую ссылку или «Без превью».', show_alert=True)
+            approvals.pending[arg] = updated
+            return await cb.answer()
         if op in ('view', 'edit', 'default', 'delete', 'choose') and not selected:
             return await cb.answer('Шаблон удалён. Откройте /poster.', show_alert=True)
         await state.clear()
@@ -244,7 +280,7 @@ async def action(cb: CallbackQuery, bot: Bot, group_id: int, approvals: Approval
             return await msg.answer('Какую подпись добавить?', reply_markup=keyboard(rows))
         if op == 'choose':
             _, name, body = selected
-            return await preview(bot, approvals, scope[1], Review(item.post, body, name, item.expires, item.owner))
+            return await preview(bot, approvals, scope[1], replace(item, signature=body, name=name))
         if op == 'view':
             key, name, body = selected
             return await msg.answer(f'<b>{html.escape(name)}</b>\n\n{body}', reply_markup=keyboard([
@@ -293,7 +329,7 @@ async def save_input(message: Message, bot: Bot, group_id: int, approvals: Appro
             item = approvals.pending.get(data['token'])
             if not item or (item.post.chat.id, item.owner) != scope:
                 return await message.answer(EXPIRED)
-            return await preview(bot, approvals, scope[1], Review(item.post, body, 'Разовая', item.expires, item.owner))
+            return await preview(bot, approvals, scope[1], replace(item, signature=body, name='Разовая'))
         name = data.get('name') or next((n for k, n, _ in templates if k == data.get('key')), None)
         if not name:
             return await message.answer(EXPIRED)
