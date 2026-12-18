@@ -8,6 +8,7 @@ from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.types import BotCommand, BotCommandScopeAllChatAdministrators, BotCommandScopeAllPrivateChats
 
 from aiogram.types import MenuButtonCommands
+from . import approval
 from .config import load_config
 from .handlers import router
 from pathlib import Path
@@ -26,6 +27,7 @@ async def main() -> None:
     if len(groups) != 1 or max(groups) >= 0:
         raise SystemExit('Private administration requires exactly one Telegram group')
     dp['group_id'] = next(iter(groups))
+    dp['approvals'] = approval.Approvals(cfg.db_path)
 
     @dp.update.outer_middleware()
     async def restrict(handler, update, data):
@@ -35,11 +37,14 @@ async def main() -> None:
         if not chat:
             return
         if chat.type == 'private':
-            if update.message or (update.callback_query and (event.data or '').startswith('u:')):
+            if update.message or (update.callback_query and (event.data or '').startswith(('u:', 's:'))):
                 return await handler(update, data)
+        elif chat.type == 'channel' and (update.channel_post or update.edited_channel_post):
+            return await handler(update, data)
         elif chat.type in ('group', 'supergroup') and chat.id in groups:
             return await handler(update, data)
 
+    dp.include_router(approval.router)
     dp.include_router(router)
 
     try:
@@ -52,6 +57,7 @@ async def main() -> None:
     await bot.set_my_commands(
         [
             BotCommand(command="zina", description="Статус охраны"),
+            BotCommand(command="poster", description="Подписи к постам · для владельца канала"),
             BotCommand(command="unban", description="Снять бан с тех, кого не пустила Зина"),
             BotCommand(command="addword", description="Добавить стоп-слова через запятую"),
             BotCommand(command="delword", description="Убрать стоп-слова"),

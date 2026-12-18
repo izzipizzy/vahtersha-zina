@@ -257,7 +257,7 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
 
 # ---------- команды админов в группе ----------
 
-@router.message(GROUPS, Command('zina', 'unban', 'addword', 'delword', 'words', 'channels'))
+@router.message(GROUPS, Command('zina', 'unban', 'addword', 'delword', 'words', 'channels', 'poster'))
 async def remove_public_command(message: Message, bot: Bot) -> None:
     await safe_delete(bot, message.chat.id, message.message_id)
 
