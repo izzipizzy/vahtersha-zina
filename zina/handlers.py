@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import sqlite3
 import time
 from typing import Optional, Set
 
@@ -217,7 +218,7 @@ async def send_captcha(message: Message, bot: Bot, cfg: Config, mem: Memory, key
 
 
 @router.callback_query(F.data.startswith("z:"))
-async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memory) -> None:
+async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memory, store: Storage) -> None:
     try:
         _, uid, idx = cb.data.split(":")
         user_id, answer = int(uid), int(idx)
@@ -234,6 +235,9 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
     chat_id = cb.message.chat.id
     key = (chat_id, user_id)
     pending = mem.pending.get(key)
+    if pending is not None and pending.message_id is None:
+        await cb.answer('Капча ещё отправляется. Нажмите ещё раз.')
+        return
     if pending is None or pending.message_id != cb.message.message_id:
         await cb.answer(texts.EXPIRED, show_alert=True)
         await safe_delete(bot, chat_id, cb.message.message_id)
@@ -243,7 +247,14 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
         pending.task.cancel()
 
     if answer == pending.correct:
-        mem.verify(key)
+        try:
+            store.verify(key)
+        except sqlite3.Error:
+            log.error('Не удалось сохранить результат проверки в SQLite')
+            await safe_delete(bot, chat_id, cb.message.message_id)
+            await republish(bot, chat_id, cb.from_user, pending.messages)
+            await cb.answer('Ответ верный, но проверку не удалось сохранить. Бан не выдан.', show_alert=True)
+            return
         mem.stat(chat_id).passed += 1
         await safe_delete(bot, chat_id, cb.message.message_id)
         published = await republish(bot, chat_id, cb.from_user, pending.messages)
@@ -432,16 +443,23 @@ async def check_message(
     key = (chat_id, user.id)
     is_spam = spam.is_spam(text, settings.words)
 
-    if mem.is_verified(key):
+    if store.is_verified(key):
         if is_spam and await safe_delete(bot, chat_id, message.message_id):
             stats.deleted += 1
         return
 
     # Непроверенный: сообщение убираем сразу, чтобы спам никто не увидел.
     # Если человек пройдёт проверку, Зина опубликует его комментарий сама.
-    if await safe_delete(bot, chat_id, message.message_id):
+    deleted = await safe_delete(bot, chat_id, message.message_id)
+    if deleted:
         stats.deleted += 1
     if edited:
+        return
+    # Пока Telegram удалял комментарий, ответ на капчу мог уже прийти.
+    # До регистрации новой капчи в send_captcha больше не отдаём управление.
+    if store.is_verified(key):
+        if deleted and not is_spam:
+            await republish(bot, chat_id, user, [message])
         return
     pending = mem.pending.get(key)
     if pending is not None:

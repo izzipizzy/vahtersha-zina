@@ -1,13 +1,7 @@
 """Хранилище.
 
-На диск пишутся ТОЛЬКО настройки, которые админ поменял сам:
-- для группы: id, список стоп-слов и флаг «удалять комментарии от имени каналов»;
-- для канала: id, подпись к постам, кнопки-ссылки и флаг автоподписи.
-Никаких данных о пользователях и сообщениях здесь нет.
-
-Всё про пользователей (кто прошёл проверку, кто сейчас проходит и его
-комментарий, ждущий проверки, черновик поста) живёт только в оперативной
-памяти и исчезает после ответа на вопрос / публикации или при перезапуске бота.
+SQLite хранит настройки и успешно пройденные проверки (только ID группы и участника).
+Незавершённые капчи, комментарии и статистика остаются в памяти процесса.
 """
 
 from __future__ import annotations
@@ -60,6 +54,11 @@ class Storage:
             " buttons TEXT NOT NULL DEFAULT '[]',"
             " auto INTEGER NOT NULL DEFAULT 1)"
         )
+        self._db.execute(
+            "CREATE TABLE IF NOT EXISTS verified ("
+            " chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,"
+            " PRIMARY KEY (chat_id, user_id)) WITHOUT ROWID"
+        )
         try:  # колонка добавлена позже — докидываем в старые базы
             self._db.execute("ALTER TABLE channels ADD COLUMN comments INTEGER NOT NULL DEFAULT 1")
         except sqlite3.OperationalError:
@@ -110,10 +109,20 @@ class Storage:
         )
         self._db.commit()
 
+    def is_verified(self, key: Key) -> bool:
+        return self._db.execute(
+            "SELECT 1 FROM verified WHERE chat_id = ? AND user_id = ?", key
+        ).fetchone() is not None
+
+    def verify(self, key: Key) -> None:
+        with self._db:
+            self._db.execute("INSERT OR IGNORE INTO verified (chat_id, user_id) VALUES (?, ?)", key)
+
     def delete(self, chat_id: int) -> None:
+        with self._db:
+            self._db.execute("DELETE FROM chats WHERE chat_id = ?", (chat_id,))
+            self._db.execute("DELETE FROM verified WHERE chat_id = ?", (chat_id,))
         self._cache.pop(chat_id, None)
-        self._db.execute("DELETE FROM chats WHERE chat_id = ?", (chat_id,))
-        self._db.commit()
 
 
 @dataclass
@@ -142,11 +151,9 @@ class ChatStats:
 class Memory:
     """Состояние в оперативной памяти. На диск не попадает."""
 
-    VERIFIED_LIMIT = 200_000
     CACHE_TTL = 600
 
     def __init__(self) -> None:
-        self.verified: Dict[Key, None] = {}  # dict как упорядоченное множество
         self.pending: Dict[Key, Pending] = {}
         self.stats: Dict[int, ChatStats] = {}
         # кого Зина забанила: chat_id -> {user_id: (имя, до какого времени или None)}. Только для /unban.
@@ -170,16 +177,6 @@ class Memory:
     def remember_channel(self, user_id: int, chat_id: int) -> None:
         recent = [c for c in self.user_channels.get(user_id, []) if c != chat_id]
         self.user_channels[user_id] = ([chat_id] + recent)[:5]
-
-    def is_verified(self, key: Key) -> bool:
-        return key in self.verified
-
-    def verify(self, key: Key) -> None:
-        self.verified.pop(key, None)
-        self.verified[key] = None
-        if len(self.verified) > self.VERIFIED_LIMIT:
-            for old in list(self.verified)[: self.VERIFIED_LIMIT // 10]:
-                del self.verified[old]
 
     def record_ban(self, chat_id: int, user_id: int, name: str, until: Optional[int]) -> None:
         bans = self.bans.setdefault(chat_id, {})
@@ -219,8 +216,6 @@ class Memory:
         self._linked[chat_id] = (time.monotonic() + self.CACHE_TTL, linked)
 
     def forget_chat(self, chat_id: int) -> None:
-        for key in [k for k in self.verified if k[0] == chat_id]:
-            del self.verified[key]
         for key in [k for k in self.pending if k[0] == chat_id]:
             p = self.pending.pop(key)
             if p.task:

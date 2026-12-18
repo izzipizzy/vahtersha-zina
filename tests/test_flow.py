@@ -2,10 +2,12 @@
 
 import asyncio
 import itertools
+import sqlite3
 import tempfile
 import time
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
@@ -150,7 +152,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn((GROUP, USER), self.mem.pending)
 
         await self.feed(press(USER, f"z:{USER}:{p.correct}", p.message_id))
-        self.assertTrue(self.mem.is_verified((GROUP, USER)))
+        self.assertTrue(self.dp['store'].is_verified((GROUP, USER)))
         self.assertEqual(self.session.of(BanChatMember), [])
 
         deleted_before = len(self.session.of(DeleteMessage))
@@ -158,6 +160,87 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.session.of(DeleteMessage)), deleted_before)
         await self.feed(comment("Горячие фото в моём профиле"))
         self.assertEqual(len(self.session.of(DeleteMessage)), deleted_before + 1)
+
+    async def test_existing_database_migration_preserves_settings(self):
+        path = f'{self.tmp.name}/old.db'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE chats(chat_id INTEGER PRIMARY KEY, words TEXT, block_channels INTEGER)')
+            db.execute('INSERT INTO chats VALUES(?, ?, 0)', (GROUP, '["test"]'))
+        db.close()
+        store = Storage(path)
+        store.verify((GROUP, USER))
+        self.assertTrue(store.is_verified((GROUP, USER)))
+        self.assertEqual(store.get(GROUP).words, ['test'])
+        self.assertFalse(store.get(GROUP).block_channels)
+
+    async def test_write_failure_does_not_ban_or_discard_comment(self):
+        await self.feed(comment('Привет'))
+        p = self.captcha()
+        with patch.object(self.dp['store'], 'verify', side_effect=sqlite3.OperationalError), self.assertLogs('zina'):
+            await self.feed(press(USER, f'z:{USER}:{p.correct}', p.message_id))
+        self.assertFalse(self.session.of(BanChatMember))
+        self.assertFalse(self.mem.pending)
+        self.assertFalse(self.dp['store'].is_verified((GROUP, USER)))
+        self.assertEqual(len(self.reposts()), 1)
+
+    async def test_pass_survives_restart_and_spam_filter_stays_active(self):
+        await self.feed(comment('Привет'))
+        p = self.captcha()
+        await self.feed(press(USER, f'z:{USER}:{p.correct}', p.message_id))
+        self.dp['mem'] = self.mem = Memory()
+        self.dp['store'] = Storage(f'{self.tmp.name}/z.db')
+        self.session.calls.clear()
+        await self.feed(comment('Вторая ветка', message_thread_id=777))
+        self.assertFalse(self.session.of(DeleteMessage))
+        await self.feed(comment('Горячие фото в моём профиле'))
+        self.assertEqual(len(self.session.of(DeleteMessage)), 1)
+        self.assertFalse(self.session.of(SendMessage))
+        self.assertFalse(self.mem.pending)
+        self.assertFalse(self.session.of(BanChatMember))
+
+    async def test_verification_is_scoped_and_deleted_with_group(self):
+        store = self.dp['store']
+        store.verify((GROUP, USER))
+        store.verify((GROUP, USER))
+        self.assertFalse(store.is_verified((GROUP, USER + 1)))
+        self.assertFalse(store.is_verified((GROUP - 1, USER)))
+        store.verify((GROUP - 1, USER))
+        store.delete(GROUP)
+        reopened = Storage(f'{self.tmp.name}/z.db')
+        self.assertFalse(reopened.is_verified((GROUP, USER)))
+        self.assertTrue(reopened.is_verified((GROUP - 1, USER)))
+
+    async def pass_during_delete(self, text, deleted=True):
+        await self.feed(comment('Первый'))
+        p = self.captcha()
+        second = comment(text)
+
+        async def delete(bot, chat_id, message_id):
+            if message_id == second.message.message_id:
+                await self.feed(press(USER, f'z:{USER}:{p.correct}', p.message_id))
+                return deleted
+            return True
+
+        with patch('zina.handlers.safe_delete', delete):
+            await self.feed(second)
+        self.assertTrue(self.dp['store'].is_verified((GROUP, USER)))
+        self.assertFalse(self.mem.pending)
+        self.assertEqual(self.mem.stat(GROUP).passed, 1)
+        self.assertFalse(self.session.of(BanChatMember))
+
+    async def test_pass_during_delete_returns_second_comment_without_captcha(self):
+        await self.pass_during_delete('Второй')
+        self.assertEqual(len(self.reposts()), 2)
+        self.assertIn('Второй', self.reposts()[1].text)
+        self.assertEqual(len(self.session.of(SendMessage)), 3)
+
+    async def test_pass_during_failed_delete_does_not_duplicate_comment(self):
+        await self.pass_during_delete('Второй', deleted=False)
+        self.assertEqual(len(self.reposts()), 1)
+
+    async def test_pass_during_delete_does_not_republish_spam(self):
+        await self.pass_during_delete('Горячие фото в моём профиле')
+        self.assertEqual(len(self.reposts()), 1)
 
     async def test_wrong_answer_bans_temporarily(self):
         await self.feed(comment("Привет"))
@@ -167,7 +250,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         bans = self.session.of(BanChatMember)
         self.assertEqual(len(bans), 1)
         self.assertGreater(bans[0].until_date, time.time() + 14 * 60)
-        self.assertFalse(self.mem.is_verified((GROUP, USER)))
+        self.assertFalse(self.dp['store'].is_verified((GROUP, USER)))
 
     async def test_timeout_bans(self):
         self.dp["cfg"] = Config(token="x", captcha_timeout=0, fail_ban_minutes=15, db_path="")
