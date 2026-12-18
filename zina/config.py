@@ -35,8 +35,7 @@ def _int(name: str, default: int) -> int:
 
 
 def load_config() -> Config:
-    _load_dotenv(Path(".env"))
-    token = os.environ.get("BOT_TOKEN", "").strip()
+    token = Path('/run/token').read_text().strip()
     if not token:
         raise SystemExit("Не задан BOT_TOKEN. Получите токен у @BotFather и положите в .env")
     if not re.fullmatch(r"\d+:[\w-]{30,}", token):

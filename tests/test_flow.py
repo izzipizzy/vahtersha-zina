@@ -14,7 +14,7 @@ from aiogram.methods import (
     BanChatMember,
     DeleteMessage,
     GetChat,
-    GetChatAdministrators,
+    GetChatAdministrators, GetChatMember,
     SendMessage,
     SendPhoto,
     SendSticker,
@@ -42,6 +42,10 @@ class FakeSession(BaseSession):
 
     async def make_request(self, bot, method, timeout=None):
         self.calls.append(method)
+        if isinstance(method, GetChatMember):
+            assert method.chat_id == GROUP
+            return SimpleNamespace(status='administrator' if method.user_id in (ADMIN, bot.id) else 'member',
+                                   can_restrict_members=True, can_delete_messages=True)
         if isinstance(method, GetChatAdministrators):
             return [SimpleNamespace(user=SimpleNamespace(id=ADMIN))]
         if isinstance(method, GetChat):
@@ -89,14 +93,18 @@ def comment(text, user_id=USER, sender_chat=None, name="Вася", **extra):
     return Update.model_validate({"update_id": next(_update_ids), "message": msg})
 
 
-def press(user_id, data, message_id):
+def dm(text, user_id=ADMIN):
+    return comment(text, user_id=user_id, chat={'id': user_id, 'type': 'private'})
+
+
+def press(user_id, data, message_id, private=False):
     return Update.model_validate({
         "update_id": next(_update_ids),
         "callback_query": {
             "id": str(next(_update_ids)), "chat_instance": "x", "data": data,
             "from": {"id": user_id, "is_bot": False, "first_name": "Кто-то"},
             "message": {"message_id": message_id, "date": int(time.time()),
-                        "chat": {"id": GROUP, "type": "supergroup"}, "text": "капча"},
+                        "chat": {'id': user_id, 'type': 'private'} if private else {"id": GROUP, "type": "supergroup"}, "text": "капча"},
         },
     })
 
@@ -108,7 +116,7 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.bot = Bot("42:TEST", session=self.session)
         self.mem = Memory()
         self.cfg = Config(token="x", captcha_timeout=60, fail_ban_minutes=15, db_path="")
-        self.dp = Dispatcher(cfg=self.cfg, mem=self.mem, store=Storage(f"{self.tmp.name}/z.db"))
+        self.dp = Dispatcher(group_id=GROUP, cfg=self.cfg, mem=self.mem, store=Storage(f"{self.tmp.name}/z.db"))
         self.dp.include_router(router)
 
     async def asyncTearDown(self):
@@ -190,18 +198,42 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.session.of(DeleteMessage)), 1)
 
     async def test_admin_adds_custom_word(self):
-        await self.feed(comment("/addword казино, ставки", user_id=ADMIN))
+        await self.feed(dm('/addword казино, ставки'))
         self.assertEqual(self.dp["store"].get(GROUP).words, ["казино", "ставки"])
-        # не-админ команду выполнить не может — это обычное сообщение новичка
-        await self.feed(comment("/addword привет"))
-        self.assertEqual(self.dp["store"].get(GROUP).words, ["казино", "ставки"])
-        self.assertIn((GROUP, USER), self.mem.pending)
+        await self.feed(dm('/addword привет', USER))
+        self.assertEqual(self.dp['store'].get(GROUP).words, ['казино', 'ставки'])
 
-    async def test_channel_owner_can_use_commands(self):
-        await self.feed(comment("/addword казино", sender_chat=CHANNEL))
-        self.assertEqual(self.dp["store"].get(GROUP).words, ["казино"])
-        await self.feed(comment("/addword чужое", sender_chat=ALIEN_CHANNEL))
-        self.assertEqual(self.dp["store"].get(GROUP).words, ["казино"])
+    async def test_private_status_and_settings(self):
+        for text in ['/start', '/zina', '/channels off', '/addword test', '/words', '/delword test']:
+            await self.feed(dm(text))
+        sent = self.session.of(SendMessage)
+        self.assertEqual([s.chat_id for s in sent], [ADMIN]*6)
+        self.assertIn('test', sent[4].text)
+        self.assertFalse(self.dp['store'].get(GROUP).block_channels)
+        self.assertEqual(self.dp['store'].get(GROUP).words, [])
+
+    async def test_no_public_admin_responses(self):
+        for text in ['/zina', '/addword spam', '/unban', '/words']:
+            await self.feed(comment(text, user_id=ADMIN))
+        self.assertEqual(self.session.of(SendMessage), [])
+        self.assertEqual(len(self.session.of(DeleteMessage)), 4)
+        self.assertEqual(self.dp['store'].get(GROUP).words, [])
+
+    async def test_channels_cannot_use_commands(self):
+        for sender in (CHANNEL, ALIEN_CHANNEL):
+            await self.feed(comment('/addword казино', sender_chat=sender))
+            self.assertEqual(self.dp['store'].get(GROUP).words, [])
+
+    async def test_old_button_does_not_consume_challenge(self):
+        await self.feed(comment('hello'))
+        p = self.captcha()
+        await self.feed(press(USER, f'z:{USER}:{p.correct}', p.message_id + 10))
+        self.assertIs(self.captcha(), p)
+
+    async def test_cached_admin_cannot_change_settings(self):
+        self.mem.set_admins(GROUP, {USER})
+        await self.feed(dm('/addword казино', USER))
+        self.assertEqual(self.dp['store'].get(GROUP).words, [])
 
     def reposts(self):
         """Что Зина опубликовала, кроме самой капчи."""
@@ -261,16 +293,17 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         p = self.captcha()
         await self.feed(press(USER, f"z:{USER}:{(p.correct + 1) % 3}", p.message_id))  # ошибся -> бан
 
-        await self.feed(comment("/unban", user_id=ADMIN))
+        await self.feed(dm('/unban'))
         listing = self.session.of(SendMessage)[-1]
         button = listing.reply_markup.inline_keyboard[0][0]
         self.assertIn("Кто-то", button.text)  # имя того, кто ошибся с ответом
         self.assertEqual(button.callback_data, f"u:{USER}")
 
-        await self.feed(press(USER, f"u:{USER}", 555))  # не админ — нельзя
+        await self.feed(press(USER, f'u:{USER}', 555, private=True))
+        await self.feed(press(ADMIN, f'u:{USER}', 555))
         self.assertEqual(self.session.of(UnbanChatMember), [])
 
-        await self.feed(press(ADMIN, f"u:{USER}", 555))
+        await self.feed(press(ADMIN, f'u:{USER}', 555, private=True))
         unban = self.session.of(UnbanChatMember)[0]
         self.assertEqual((unban.chat_id, unban.user_id, unban.only_if_banned), (GROUP, USER, True))
         self.assertEqual(self.mem.active_bans(GROUP), {})

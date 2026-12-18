@@ -8,7 +8,7 @@ from typing import Optional, Set
 from aiogram import Bot, F, Router
 from aiogram.enums import ChatMemberStatus, ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError
-from aiogram.filters import Command, CommandObject, CommandStart, Filter
+from aiogram.filters import Command, CommandObject, Filter
 from aiogram.fsm.context import FSMContext
 from aiogram.methods import SendMessage
 from aiogram.types import (
@@ -52,7 +52,7 @@ async def get_admins(bot: Bot, mem: Memory, chat_id: int) -> Set[int]:
             members = await bot.get_chat_administrators(chat_id)
             admins = {m.user.id for m in members}
         except TelegramAPIError:
-            admins = set()
+            return set()
         mem.set_admins(chat_id, admins)
     return admins
 
@@ -68,21 +68,23 @@ async def get_linked_channel(bot: Bot, mem: Memory, chat_id: int) -> Optional[in
     return linked
 
 
-async def is_admin_message(message: Message, bot: Bot, mem: Memory) -> bool:
-    if message.sender_chat:
-        # анонимный администратор или владелец канала, пишущий от имени своего канала
-        return message.sender_chat.id in (
-            message.chat.id,
-            await get_linked_channel(bot, mem, message.chat.id),
-        )
-    if message.from_user is None:
+PRIVATE = F.chat.type == ChatType.PRIVATE
+
+
+async def authorized(bot, group_id, user_id, *, unban=False):
+    try:
+        member = await bot.get_chat_member(group_id, user_id)
+    except TelegramAPIError:
         return False
-    return message.from_user.id in await get_admins(bot, mem, message.chat.id)
+    return member.status == ChatMemberStatus.CREATOR or (
+        member.status == ChatMemberStatus.ADMINISTRATOR
+        and (not unban or member.can_restrict_members)
+    )
 
 
 class IsAdmin(Filter):
-    async def __call__(self, message: Message, bot: Bot, mem: Memory) -> bool:
-        return await is_admin_message(message, bot, mem)
+    async def __call__(self, message: Message, bot: Bot, group_id: Optional[int] = None) -> bool:
+        return group_id is not None and await authorized(bot, group_id, message.from_user.id)
 
 
 async def punish(bot: Bot, cfg: Config, mem: Memory, chat_id: int, user_id: int, name: str) -> None:
@@ -207,6 +209,9 @@ async def send_captcha(message: Message, bot: Bot, cfg: Config, mem: Memory, key
         log.warning("Не удалось отправить капчу: %s", e.message)
         mem.pending.pop(key, None)
         return
+    if mem.pending.get(key) is not pending:
+        await safe_delete(bot, message.chat.id, sent.message_id)
+        return
     pending.message_id = sent.message_id
     pending.task = asyncio.create_task(expire_captcha(bot, cfg, mem, key))
 
@@ -228,11 +233,12 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
 
     chat_id = cb.message.chat.id
     key = (chat_id, user_id)
-    pending = mem.pending.pop(key, None)
-    if pending is None:
+    pending = mem.pending.get(key)
+    if pending is None or pending.message_id != cb.message.message_id:
         await cb.answer(texts.EXPIRED, show_alert=True)
         await safe_delete(bot, chat_id, cb.message.message_id)
         return
+    del mem.pending[key]
     if pending.task:
         pending.task.cancel()
 
@@ -251,12 +257,17 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
 
 # ---------- команды админов в группе ----------
 
-@router.message(GROUPS, Command("zina", "start", "help"), IsAdmin())
-async def cmd_status(message: Message, bot: Bot, mem: Memory, store: Storage) -> None:
-    s = store.get(message.chat.id)
-    st = mem.stat(message.chat.id)
+@router.message(GROUPS, Command('zina', 'unban', 'addword', 'delword', 'words', 'channels'))
+async def remove_public_command(message: Message, bot: Bot) -> None:
+    await safe_delete(bot, message.chat.id, message.message_id)
+
+
+@router.message(PRIVATE, Command('zina', 'start', 'help'), IsAdmin())
+async def cmd_status(message: Message, bot: Bot, mem: Memory, store: Storage, group_id: int) -> None:
+    s = store.get(group_id)
+    st = mem.stat(group_id)
     try:
-        me = await bot.get_chat_member(message.chat.id, bot.id)
+        me = await bot.get_chat_member(group_id, bot.id)
         rights_ok = me.status == ChatMemberStatus.CREATOR or (
             me.status == ChatMemberStatus.ADMINISTRATOR
             and me.can_delete_messages
@@ -272,7 +283,8 @@ async def cmd_status(message: Message, bot: Bot, mem: Memory, store: Storage) ->
             deleted=st.deleted,
             passed=st.passed,
             failed=st.failed,
-        )
+        ) + '\n\n/words — стоп-слова\n/addword и /delword — изменить список\n/channels — фильтр каналов\n/unban — снять бан'
+
     )
 
 
@@ -287,23 +299,26 @@ def unban_view(mem: Memory, chat_id: int):
     return texts.UNBAN_LIST, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-@router.message(GROUPS, Command("unban"), IsAdmin())
-async def cmd_unban(message: Message, mem: Memory) -> None:
-    text, markup = unban_view(mem, message.chat.id)
+@router.message(PRIVATE, Command('unban'), IsAdmin())
+async def cmd_unban(message: Message, mem: Memory, group_id: int) -> None:
+    text, markup = unban_view(mem, group_id)
     await message.reply(text, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("u:"))
-async def on_unban(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
-    if cb.message is None:
+async def on_unban(cb: CallbackQuery, bot: Bot, mem: Memory, group_id: int) -> None:
+    if not cb.message or cb.message.chat.type != ChatType.PRIVATE or cb.message.chat.id != cb.from_user.id:
         await cb.answer()
         return
-    chat_id = cb.message.chat.id
-    if cb.from_user.id not in await get_admins(bot, mem, chat_id):
+    chat_id = group_id
+    if not await authorized(bot, group_id, cb.from_user.id, unban=True):
         await cb.answer(texts.UNBAN_ADMINS_ONLY, show_alert=True)
         return
     try:
         user_id = int(cb.data.split(":")[1])
+        if user_id not in mem.active_bans(chat_id):
+            await cb.answer('Список устарел. Откройте /unban заново.', show_alert=True)
+            return
         await bot.unban_chat_member(chat_id, user_id, only_if_banned=True)
     except (ValueError, TelegramAPIError):
         await cb.answer(texts.UNBAN_FAILED, show_alert=True)
@@ -317,39 +332,43 @@ async def on_unban(cb: CallbackQuery, bot: Bot, mem: Memory) -> None:
         pass
 
 
-@router.message(GROUPS, Command("addword"), IsAdmin())
-async def cmd_addword(message: Message, command: CommandObject, store: Storage) -> None:
+@router.message(PRIVATE, Command('addword'), IsAdmin())
+async def cmd_addword(message: Message, command: CommandObject, store: Storage, group_id: int) -> None:
     new = [w.strip().lower() for w in (command.args or "").split(",") if w.strip()]
     if not new:
         await message.reply("Напишите так: <code>/addword казино, ставки</code>")
         return
-    s = store.get(message.chat.id)
+    s = store.get(group_id)
     s.words = sorted(set(s.words) | set(new))
-    store.save(message.chat.id, s)
+    store.save(group_id, s)
     await message.reply(f"Записала. Стоп-слов теперь: {len(s.words)}.")
 
 
-@router.message(GROUPS, Command("delword"), IsAdmin())
-async def cmd_delword(message: Message, command: CommandObject, store: Storage) -> None:
+@router.message(PRIVATE, Command('delword'), IsAdmin())
+async def cmd_delword(message: Message, command: CommandObject, store: Storage, group_id: int) -> None:
     gone = {w.strip().lower() for w in (command.args or "").split(",") if w.strip()}
-    s = store.get(message.chat.id)
+    if not gone:
+        await message.reply('Напишите так: <code>/delword казино, ставки</code>')
+        return
+    s = store.get(group_id)
     s.words = [w for w in s.words if w not in gone]
-    store.save(message.chat.id, s)
+    store.save(group_id, s)
     await message.reply(f"Вычеркнула. Стоп-слов осталось: {len(s.words)}.")
 
 
-@router.message(GROUPS, Command("words"), IsAdmin())
-async def cmd_words(message: Message, store: Storage) -> None:
-    words = store.get(message.chat.id).words
+@router.message(PRIVATE, Command('words'), IsAdmin())
+async def cmd_words(message: Message, store: Storage, group_id: int) -> None:
+    words = store.get(group_id).words
     if not words:
         await message.reply("Своих стоп-слов нет — работаю по встроенному списку.")
         return
-    listing = ", ".join(f"<code>{w}</code>" for w in words)
-    await message.reply(f"Стоп-слова этого чата: {listing}")
+    listing = 'Стоп-слова группы: ' + ', '.join(words)
+    for i in range(0, len(listing), 2000):
+        await message.reply(listing[i:i+2000], parse_mode=None)
 
 
-@router.message(GROUPS, Command("channels"), IsAdmin())
-async def cmd_channels(message: Message, command: CommandObject, store: Storage) -> None:
+@router.message(PRIVATE, Command('channels'), IsAdmin())
+async def cmd_channels(message: Message, command: CommandObject, store: Storage, group_id: int) -> None:
     arg = (command.args or "").strip().lower()
     if arg not in ("on", "off"):
         await message.reply(
@@ -357,9 +376,9 @@ async def cmd_channels(message: Message, command: CommandObject, store: Storage)
             "<code>/channels off</code> — пропускать их (спам-фильтр всё равно работает)"
         )
         return
-    s = store.get(message.chat.id)
+    s = store.get(group_id)
     s.block_channels = arg == "on"
-    store.save(message.chat.id, s)
+    store.save(group_id, s)
     await message.reply("Каналы теперь не пускаю." if s.block_channels else "Каналы пускаю.")
 
 
@@ -454,37 +473,8 @@ async def on_my_status(event: ChatMemberUpdated, bot: Bot, mem: Memory, store: S
         mem.forget_chat(chat_id)
         return
 
-    if new.status == ChatMemberStatus.ADMINISTRATOR:
-        if new.can_delete_messages and new.can_restrict_members:
-            text = texts.ON_DUTY
-        else:
-            text = texts.NEED_RIGHTS
-    elif new.status == ChatMemberStatus.MEMBER:
-        text = texts.NEED_RIGHTS
-    else:
-        return
-    try:
-        await bot.send_message(chat_id, text)
-    except TelegramAPIError:
-        pass
 
-
-# ---------- личка ----------
-
-@router.message(F.chat.type == ChatType.PRIVATE, CommandStart())
-@router.message(F.chat.type == ChatType.PRIVATE, Command("help"))
-async def cmd_start(message: Message, bot: Bot, state: FSMContext) -> None:
+@router.message(PRIVATE)
+async def private_other(message: Message, state: FSMContext) -> None:
     await state.clear()
-    me = await bot.me()
-    await message.answer(texts.HELP.format(username=me.username))
-
-
-@router.message(F.chat.type == ChatType.PRIVATE, Command("privacy"))
-async def cmd_privacy(message: Message) -> None:
-    await message.answer(texts.PRIVACY)
-
-
-@router.message(F.chat.type == ChatType.PRIVATE)
-async def private_other(message: Message, bot: Bot) -> None:
-    me = await bot.me()
-    await message.answer(texts.HELP.format(username=me.username))
+    await message.answer('Управление доступно только администраторам группы. Для проверки отправьте /zina.')

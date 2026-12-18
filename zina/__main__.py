@@ -7,10 +7,10 @@ from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramUnauthorizedError
 from aiogram.types import BotCommand, BotCommandScopeAllChatAdministrators, BotCommandScopeAllPrivateChats
 
-from . import texts
+from aiogram.types import MenuButtonCommands
 from .config import load_config
 from .handlers import router
-from .poster import router as poster_router
+from pathlib import Path
 from .storage import Memory, Storage
 
 
@@ -22,7 +22,24 @@ async def main() -> None:
 
     bot = Bot(cfg.token, default=DefaultBotProperties(parse_mode=ParseMode.HTML, link_preview_is_disabled=True))
     dp = Dispatcher(cfg=cfg, mem=Memory(), store=Storage(cfg.db_path))
-    dp.include_router(poster_router)  # раньше основного: его шаги в личке важнее общего ответа
+    groups = {int(x) for x in Path('/run/groups').read_text().split(',')}
+    if len(groups) != 1 or max(groups) >= 0:
+        raise SystemExit('Private administration requires exactly one Telegram group')
+    dp['group_id'] = next(iter(groups))
+
+    @dp.update.outer_middleware()
+    async def restrict(handler, update, data):
+        event = update.event
+        message = getattr(event, 'message', None) if update.callback_query else event
+        chat = getattr(message, 'chat', None)
+        if not chat:
+            return
+        if chat.type == 'private':
+            if update.message or (update.callback_query and (event.data or '').startswith('u:')):
+                return await handler(update, data)
+        elif chat.type in ('group', 'supergroup') and chat.id in groups:
+            return await handler(update, data)
+
     dp.include_router(router)
 
     try:
@@ -31,16 +48,7 @@ async def main() -> None:
         await bot.session.close()
         raise SystemExit("Telegram не принял токен. Проверьте его в @BotFather и запустите ./set_token.sh ещё раз.")
 
-    await bot.set_my_short_description(texts.SHORT_DESCRIPTION)
-    await bot.set_my_description(texts.DESCRIPTION)
-    await bot.set_my_commands(
-        [
-            BotCommand(command="start", description="Что умеет Зина и как подключить"),
-            BotCommand(command="poster", description="Подпись, кнопки и посты для канала"),
-            BotCommand(command="privacy", description="Какие данные хранятся"),
-        ],
-        scope=BotCommandScopeAllPrivateChats(),
-    )
+    await bot.delete_my_commands(scope=BotCommandScopeAllChatAdministrators())
     await bot.set_my_commands(
         [
             BotCommand(command="zina", description="Статус охраны"),
@@ -50,9 +58,10 @@ async def main() -> None:
             BotCommand(command="words", description="Список стоп-слов"),
             BotCommand(command="channels", description="on/off — пускать ли комментарии каналов"),
         ],
-        scope=BotCommandScopeAllChatAdministrators(),
+        scope=BotCommandScopeAllPrivateChats(),
     )
 
+    await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
     logging.getLogger("zina").info("Зина на посту: @%s", me.username)
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
