@@ -147,6 +147,14 @@ def build_copies(message: Message, chat_id: int, header: str) -> list:
     return [SendMessage(chat_id=chat_id, text=header, parse_mode=ParseMode.HTML, **where), copy]
 
 
+def record_comment(store: Storage, message: Message, user: User) -> None:
+    try:
+        store.ratings.record(message, user)
+    except sqlite3.Error:
+        # Ratings must not interrupt captcha recovery or publishing the next held comment.
+        log.warning('Не удалось записать комментарий в рейтинг')
+
+
 async def republish(bot: Bot, chat_id: int, user: User, messages: list, store: Storage) -> bool:
     header = texts.REPOST_HEADER.format(mention=user.mention_html())
     ok = True
@@ -156,7 +164,7 @@ async def republish(bot: Bot, chat_id: int, user: User, messages: list, store: S
                 sent = await bot(method)
             # Count the actual copy, not a separate author header or the deleted original.
             if isinstance(sent, Message):
-                store.ratings.record(sent, user)
+                record_comment(store, sent, user)
         except (TelegramAPIError, TypeError) as e:  # TypeError — тип сообщения нельзя скопировать
             log.warning("Не удалось опубликовать комментарий: %s", type(e).__name__)
             ok = False
@@ -452,7 +460,7 @@ async def check_message(
                 stats.deleted += 1
                 store.ratings.remove(chat_id, message.message_id)
         elif not edited:
-            store.ratings.record(message, user)
+            record_comment(store, message, user)
         return
 
     # Непроверенный: сообщение убираем сразу, чтобы спам никто не увидел.

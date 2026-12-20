@@ -103,6 +103,9 @@ class Ratings:
         # Never publish an old snapshot after a privacy or configuration change.
         self.db.execute("DELETE FROM rating_reports WHERE gid=? AND status IN ('draft','later')", (gid,))
 
+    def has_author(self, gid, uid):
+        return self.db.execute('SELECT 1 FROM rating_users WHERE gid=? AND uid=?', (gid, uid)).fetchone() is not None
+
     def hidden(self, gid, uid):
         row = self.db.execute('SELECT hidden FROM rating_users WHERE gid=? AND uid=?', (gid, uid)).fetchone()
         return bool(row and row[0])
@@ -111,9 +114,14 @@ class Ratings:
         with self.db:
             self.db.execute("INSERT INTO rating_users VALUES(?,?,'',?) ON CONFLICT(gid,uid) "
                             'DO UPDATE SET hidden=excluded.hidden', (gid, uid, int(value)))
-            # A user without comments must not be able to discard the owner's draft.
-            if self.db.execute('SELECT 1 FROM rating_messages WHERE gid=? AND uid=? LIMIT 1', (gid, uid)).fetchone():
-                self.invalidate(gid)
+            # Invalidate affected drafts without re-triggering automatic delivery.
+            if value:
+                rows = self.db.execute("SELECT week,board FROM rating_reports WHERE gid=? "
+                                       "AND status IN ('draft','later')", (gid,)).fetchall()
+                for week, board in rows:
+                    if any(author == uid for author, _ in json.loads(board)):
+                        self.db.execute("UPDATE rating_reports SET status='stale',body='',board='[]' "
+                                        "WHERE gid=? AND week=?", (gid, week))
 
     def record(self, message, user):
         gid = message.chat.id
@@ -206,7 +214,7 @@ class Ratings:
             return self.db.execute('''INSERT INTO rating_reports(gid,week,status,board,body,version,due,dest,owner)
                 VALUES(?,?,'draft',?,?,?,0,?,?) ON CONFLICT(gid,week) DO UPDATE SET
                 board=excluded.board,body=excluded.body,version=excluded.version,dest=excluded.dest,
-                owner=excluded.owner,status='draft',due=0 WHERE status IN ('draft','later')''',
+                owner=excluded.owner,status='draft',due=0 WHERE status IN ('draft','later','stale')''',
                 (gid, week, json.dumps(board), text, version, dest, owner)).rowcount
 
     def transition(self, report, status, *, due=0, sent_id=None):

@@ -323,6 +323,16 @@ class FlowTest(unittest.IsolatedAsyncioTestCase):
         return [c for c in self.session.calls
                 if isinstance(c, (SendMessage, SendPhoto, SendSticker)) and "пропуск" not in (getattr(c, "text", "") or "")]
 
+    async def test_rating_write_failure_does_not_interrupt_captcha(self):
+        await self.feed(comment('first'))
+        await self.feed(comment('second'))
+        p = self.captcha()
+        with patch.object(self.dp['store'].ratings, 'record', side_effect=sqlite3.OperationalError), self.assertLogs('zina'):
+            await self.feed(press(USER, f'z:{USER}:{p.correct}', p.message_id))
+        self.assertEqual(len(self.reposts()), 2)
+        self.assertEqual(len(self.session.of(AnswerCallbackQuery)), 1)
+        self.assertTrue(self.dp['store'].is_verified((GROUP, USER)))
+
     async def test_comment_is_published_after_passing(self):
         await self.feed(comment("Классный пост, <спасибо>!"))
         await self.feed(comment("И ещё вопрос"))  # второй, пока висит капча

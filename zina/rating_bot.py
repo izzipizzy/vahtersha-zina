@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from aiogram import F, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, MessageReactionUpdated, Update
 
@@ -64,7 +64,11 @@ async def access(bot, gid):
     group = await bot.get_chat(gid)
     admins = await bot.get_chat_administrators(gid)
     channel = group.linked_chat_id
-    people = await bot.get_chat_administrators(channel) if channel else admins
+    try:
+        people = await bot.get_chat_administrators(channel) if channel else admins
+    except (TelegramBadRequest, TelegramForbiddenError):
+        # Never grant a group admin the linked channel owner's privileges.
+        people = []
     owner = next((p.user.id for p in people if p.status == 'creator'), 0)
     return Access(owner, channel, frozenset(p.user.id for p in admins))
 
@@ -234,6 +238,12 @@ class Reports:
         try:
             sent = await self.bot.send_message(report['dest'], report['body'], parse_mode=None,
                                                disable_web_page_preview=True)
+        except (TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter):
+            # Definite rejection: require a fresh confirmation for a manual retry.
+            self.r.transition({**report, 'status': 'sending'}, 'draft')
+            self.r.save_draft(gid, report['week'], board, report['body'], new_version(),
+                              report['dest'], ctx.owner)
+            return 'Telegram отклонил публикацию. Проверьте права и откройте черновик заново через /rating.'
         except TelegramAPIError:
             return 'Доставка не подтверждена. Проверьте чат. Повторная отправка заблокирована.'
         self.r.transition({**report, 'status': 'sending'}, 'published', sent_id=sent.message_id)

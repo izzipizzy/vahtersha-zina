@@ -91,7 +91,7 @@ async def dashboard(msg, uid, op, arg, reports, state):
     week = monday(now) - WEEK
     cfg = r.config(gid)
     if op in ('me', 'hide', 'visible', 'rules'):
-        if not await member(bot, gid, uid):
+        if not r.has_author(gid, uid) and not await member(bot, gid, uid):
             return await show(msg, 'Личная статистика доступна участникам группы.')
         if op == 'rules':
             values = ' · '.join(f'{k} {v}' for k, v in cfg['weights'].items())
@@ -101,12 +101,13 @@ async def dashboard(msg, uid, op, arg, reports, state):
                               keys(one('К статистике', 'me')))
         if op in ('hide', 'visible') and r.hidden(gid, uid) != (op == 'hide'):
             r.hide(gid, uid, op == 'hide')
-            reports.checked = None
         admins = {m.user.id for m in await bot.get_chat_administrators(gid)}
         return await show(msg, *personal(r, gid, uid, admins, now))
 
     ctx = await access(bot, gid)
-    if not ctx.owner or ctx.owner != uid:
+    if not ctx.owner:
+        return await show(msg, 'Не удалось определить владельца. Проверьте права администратора бота в группе и связанном канале.')
+    if ctx.owner != uid:
         return await show(msg, DENIED + ' Ваша статистика: /me.')
     if op in PERIODS:
         return await show(msg, *summary(r, gid, op, ctx.admins, now))
@@ -151,7 +152,7 @@ async def dashboard(msg, uid, op, arg, reports, state):
 
     report = r.report(gid, week)
     if op == 'draft':
-        if not report:
+        if not report or report['status'] == 'stale':
             report, reason = reports.generate(ctx, week, manual=True)
             if not report:
                 return await show(msg, 'На этой неделе без отчёта. ' + reason, keys(BACK))

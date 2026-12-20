@@ -4,7 +4,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import patch
 
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramForbiddenError
+from aiogram.exceptions import TelegramForbiddenError, TelegramNetworkError
 from aiogram.methods import SendMessage, GetChatMember, GetChat, GetChatAdministrators
 from aiogram.types import Update
 
@@ -22,16 +22,21 @@ class RatingSession(FakeSession):
     owner = ADMIN
     fail = None
     can_post = False
+    status = 'member'
+    channel_denied = False
+    failure = TelegramForbiddenError
 
     async def make_request(self, bot, method, timeout=None):
         if isinstance(method, GetChatAdministrators):
+            if self.channel_denied and method.chat_id == CHANNEL:
+                raise TelegramForbiddenError(method=method, message='no access')
             return [Obj(user=author(self.owner), status='creator')]
         if isinstance(method, GetChat):
             return Obj(linked_chat_id=CHANNEL)
         if isinstance(method, GetChatMember):
-            return Obj(status='member', can_post_messages=self.can_post)
+            return Obj(status=self.status, can_post_messages=self.can_post)
         if isinstance(method, SendMessage) and method.chat_id == self.fail:
-            raise TelegramForbiddenError(method=method, message='blocked')
+            raise self.failure(method=method, message='blocked')
         return await super().make_request(bot, method, timeout)
 
 
@@ -190,7 +195,48 @@ class RatingTest(Ledger, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.public())
         self.assertEqual(self.r.report(G, W)['status'], 'later')
 
+    async def test_nonmember_commenter_can_hide_without_repeated_notifications(self):
+        self.seed()
+        self.session.status = 'left'
+        await self.reports.tick(NOW)
+        await self.feed(dm('/me', 1))
+        self.assertIn('Моя статистика', self.last().text)
+        for action in ['hide', 'visible', 'hide', 'visible']:
+            await self.click('r:' + action, 1)
+            self.assertEqual(self.r.hidden(G, 1), action == 'hide')
+            await Reports(self.bot, G, self.r).tick(NOW+120)
+        self.assertEqual(len([s for s in self.session.of(SendMessage) if s.chat_id == ADMIN]), 1)
+        self.assertEqual(self.r.report(G, W)['status'], 'stale')
+        await self.click('r:draft')
+        self.assertIn('Комментаторы недели', self.last().text)
+
+    async def test_no_channel_access_does_not_grant_group_owner_rights(self):
+        self.seed()
+        self.session.channel_denied = True
+        await self.reports.tick(NOW)
+        self.assertFalse(self.session.of(SendMessage))
+        await self.feed(dm('/rating'))
+        self.assertIn('связанном канале', self.last().text)
+        self.assertIsNone(self.r.report(G, W))
+
+    async def test_rejected_send_requires_new_confirmation(self):
+        self.seed()
+        await self.reports.tick(NOW)
+        await self.click(self.button())
+        old = self.button()
+        self.session.fail = G
+        await self.click(old)
+        self.assertEqual(self.r.report(G, W)['status'], 'draft')
+        self.session.fail = None
+        await self.click(old)
+        self.assertFalse(self.public())
+        await self.click('r:draft')
+        await self.click(self.button())
+        await self.click(self.button())
+        self.assertEqual(len(self.public()), 1)
+
     async def test_uncertain_public_send_never_retries(self):
+        self.session.failure = TelegramNetworkError
         self.seed()
         await self.reports.tick(NOW)
         await self.click(self.button())
