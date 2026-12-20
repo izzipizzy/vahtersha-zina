@@ -12,6 +12,8 @@ import sqlite3
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from .ratings import Ratings
 from typing import TYPE_CHECKING, Dict, List, Optional, Set, Tuple
 
 if TYPE_CHECKING:
@@ -64,6 +66,7 @@ class Storage:
         except sqlite3.OperationalError:
             pass
         self._db.commit()
+        self.ratings = Ratings(self._db)
         self._cache: Dict[int, ChatSettings] = {}
         self._channels: Dict[int, ChannelSettings] = {}
 
@@ -122,6 +125,7 @@ class Storage:
         with self._db:
             self._db.execute("DELETE FROM chats WHERE chat_id = ?", (chat_id,))
             self._db.execute("DELETE FROM verified WHERE chat_id = ?", (chat_id,))
+        self.ratings.clear(chat_id)
         self._cache.pop(chat_id, None)
 
 

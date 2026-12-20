@@ -147,13 +147,16 @@ def build_copies(message: Message, chat_id: int, header: str) -> list:
     return [SendMessage(chat_id=chat_id, text=header, parse_mode=ParseMode.HTML, **where), copy]
 
 
-async def republish(bot: Bot, chat_id: int, user: User, messages: list) -> bool:
+async def republish(bot: Bot, chat_id: int, user: User, messages: list, store: Storage) -> bool:
     header = texts.REPOST_HEADER.format(mention=user.mention_html())
     ok = True
     for message in messages:
         try:
             for method in build_copies(message, chat_id, header):
-                await bot(method)
+                sent = await bot(method)
+            # Count the actual copy, not a separate author header or the deleted original.
+            if isinstance(sent, Message):
+                store.ratings.record(sent, user)
         except (TelegramAPIError, TypeError) as e:  # TypeError — тип сообщения нельзя скопировать
             log.warning("Не удалось опубликовать комментарий: %s", type(e).__name__)
             ok = False
@@ -252,12 +255,12 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
         except sqlite3.Error:
             log.error('Не удалось сохранить результат проверки в SQLite')
             await safe_delete(bot, chat_id, cb.message.message_id)
-            await republish(bot, chat_id, cb.from_user, pending.messages)
+            await republish(bot, chat_id, cb.from_user, pending.messages, store)
             await cb.answer('Ответ верный, но проверку не удалось сохранить. Бан не выдан.', show_alert=True)
             return
         mem.stat(chat_id).passed += 1
         await safe_delete(bot, chat_id, cb.message.message_id)
-        published = await republish(bot, chat_id, cb.from_user, pending.messages)
+        published = await republish(bot, chat_id, cb.from_user, pending.messages, store)
         await cb.answer(texts.PASSED if published else texts.PASSED_RESEND, show_alert=True)
     else:
         mem.stat(chat_id).failed += 1
@@ -268,7 +271,7 @@ async def on_captcha_answer(cb: CallbackQuery, bot: Bot, cfg: Config, mem: Memor
 
 # ---------- команды админов в группе ----------
 
-@router.message(GROUPS, Command('zina', 'unban', 'addword', 'delword', 'words', 'channels', 'poster'))
+@router.message(GROUPS, Command('zina', 'unban', 'addword', 'delword', 'words', 'channels', 'poster', 'rating', 'me', 'top', 'month', 'alltime'))
 async def remove_public_command(message: Message, bot: Bot) -> None:
     await safe_delete(bot, message.chat.id, message.message_id)
 
@@ -444,8 +447,12 @@ async def check_message(
     is_spam = spam.is_spam(text, settings.words)
 
     if store.is_verified(key):
-        if is_spam and await safe_delete(bot, chat_id, message.message_id):
-            stats.deleted += 1
+        if is_spam:
+            if await safe_delete(bot, chat_id, message.message_id):
+                stats.deleted += 1
+                store.ratings.remove(chat_id, message.message_id)
+        elif not edited:
+            store.ratings.record(message, user)
         return
 
     # Непроверенный: сообщение убираем сразу, чтобы спам никто не увидел.
@@ -459,7 +466,7 @@ async def check_message(
     # До регистрации новой капчи в send_captcha больше не отдаём управление.
     if store.is_verified(key):
         if deleted and not is_spam:
-            await republish(bot, chat_id, user, [message])
+            await republish(bot, chat_id, user, [message], store)
         return
     pending = mem.pending.get(key)
     if pending is not None:
@@ -492,7 +499,12 @@ async def on_my_status(event: ChatMemberUpdated, bot: Bot, mem: Memory, store: S
         return
 
 
+@router.message(PRIVATE, Command('privacy'))
+async def privacy(message: Message) -> None:
+    await message.answer(texts.PRIVACY)
+
+
 @router.message(PRIVATE)
 async def private_other(message: Message, state: FSMContext) -> None:
     await state.clear()
-    await message.answer('Управление доступно только администраторам группы. Для проверки отправьте /zina.')
+    await message.answer('Баллы и участие в рейтинге: /me. Какие данные храню: /privacy. Управление группой для администраторов: /zina.')
